@@ -12,7 +12,7 @@ import logging
 import os
 from datetime import datetime, timezone
  
-from langchain.agents import AgentExecutor, create_tool_calling_agent
+from langchain_classic.agents import AgentExecutor, create_tool_calling_agent
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import tool
 from langchain_groq import ChatGroq
@@ -48,6 +48,9 @@ def _make_id(url: str) -> str:
 
 @tool
 def search_news(query: str) -> list[dict]:
+    """
+    Search NewsAPI for recent articles matching the query.
+    """
     client = NewsApiClient(api_key=os.environ['NEWSAPI_KEY'])
 
     @retry(
@@ -59,7 +62,7 @@ def search_news(query: str) -> list[dict]:
         return client.get_everything(q=query,
                                     language="en",
                                     sort_by="publishedAt",
-                                    page_size=20)
+                                    page_size=5)
     
     response = _call()
     articles = response.get("articles", [])
@@ -89,7 +92,7 @@ def search_news(query: str) -> list[dict]:
 def _build_agent() -> AgentExecutor:
     """Construct the LangChain agent"""
     llm = ChatGroq(
-        model="llama3-8b-8192",
+        model="llama-3.3-70b-versatile",    
         temperature=0,
         api_key=os.environ["GROQ_API_KEY"]
     )
