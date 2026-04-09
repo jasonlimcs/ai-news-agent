@@ -39,7 +39,7 @@ class Article(BaseModel):
     @property
     def embeddable_text(self) -> str:
         """Concatenate title + description for embedding"""
-        return f"{self.title}. self.description"
+        return f"{self.title}. {self.description}"
     
 def _make_id(url: str) -> str:
     return hashlib.sha256(url.encode()).hexdigest()[:32]
@@ -62,11 +62,11 @@ def search_news(query: str) -> list[dict]:
                                     page_size=20)
     
     response = _call()
-    articles = response.get("articles, []")
+    articles = response.get("articles", [])
 
     results = []
     for a in articles:
-        if not a.get("title") or not a.get("descrption"):
+        if not a.get("title") or not a.get("description"):
             continue
         results.append(
             {
@@ -100,35 +100,54 @@ def _build_agent() -> AgentExecutor:
                 "system",
                 (
                     "You are a news research assistant. "
-                    "When given a topic, use the search_news tool to find recent articles about it."
-                    "Always call the tool. Do not answer from memory."
+                    "When given a topic, call the search_news tool multiple times "
+                    "with different, specific query strings to get broad coverage. "
+                    "For example, for 'AI regulation' you might search for "
+                    "'EU AI Act 2024', 'US AI policy executive order', and "
+                    "'China artificial intelligence regulation'. "
+                    "Aim for 2-4 targeted sub-queries per topic. "
+                    "Do not answer from memory. Always use the tool."
                 )
             ),
-            ("human", "{input}"),
-            {"placeholder", "{agent_scratchpad}"},
+            ("human", "Find recent news articles covering this topic: {topic}"),
+            ("placeholder", "{agent_scratchpad}"),
         ]
     )
 
     agent = create_tool_calling_agent(llm=llm, tools=[search_news], prompt=prompt)
-    return AgentExecutor(agent=agent, tools=[search_news], verbose=False)
+    return AgentExecutor(agent=agent, tools=[search_news], verbose=True, return_intermediate_steps=True, max_iterations=6)
 
+
+# interface
 
 def fetch_articles(topic:str) -> list[Article]:
     agent = _build_agent()
-    result = agent.invoke({"input": f"Find recent news articles about: {topic}"})
+    result = agent.invoke({"topic": topic})
 
     raw_articles: list[dict] = []
 
-     # The agent may return the tool output directly or as a string summary.
-    # We call the tool ourselves as the canonical source of truth.
-    raw_articles = search_news.invoke(topic)
+    for action, tool_output in result.get("intermediate_steps", []):
+        if isinstance(tool_output, list):
+            raw_articles.extend(tool_output)
+        else:
+            logger.warning(
+                "Unexpected tool output type from '%s': %s",
+                action.tool,
+                type(tool_output),
+            )
 
+    seen_urls: set[str] = set()
     articles: list[Article] = []
 
     for raw in raw_articles:
+        url = raw.get("url", "")
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+
         try:
             article = Article(
-                article_id=_make_id(raw["url"]),
+                article_id=_make_id(url),
                 title=raw["title"],
                 description=raw.get("description", ""),
                 content=raw.get("content", ""),
@@ -141,6 +160,11 @@ def fetch_articles(topic:str) -> list[Article]:
         except Exception as e:
             logger.warning("Skipping malformed article: %s", e)
 
-    logger.info("Fetched %d articles for topic: '%s'", len(articles), topic)
+    logger.info(
+        "Fetched %d unique articles for topic '%s' across %d tool calls",
+        len(articles),
+        topic,
+        len(result.get("intermediate_steps", [])),
+    )
     return articles
 
