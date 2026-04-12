@@ -114,7 +114,7 @@ def fetch_recent_by_topic(topic: str, top_k:int = 50) -> list[dict]:
     
     """
     index = _get_index()
-    dummy_vector = [0.0] * EMBEDDING_DIM
+    dummy_vector = [1e-7] * EMBEDDING_DIM
     results = index.query(
         vector=dummy_vector,
         top_k=top_k,
