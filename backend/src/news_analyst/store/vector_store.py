@@ -118,8 +118,8 @@ def fetch_recent_by_topic(topic: str, top_k:int = 50) -> list[dict]:
     results = index.query(
         vector=dummy_vector,
         top_k=top_k,
-        filter=[{"topic": {"$eq": topic}}],
+        filter={"topic": {"$eq": topic}},
         include_metadata=True
     )
     matches = results.get("matches", [])
-    return [m["metadata"] for m in matches]
+    return [{"article_id": m["id"], **m["metadata"]} for m in matches]
