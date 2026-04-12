@@ -118,7 +118,7 @@ def _format_articles_for_prompt(articles: list[dict]) -> str:
     lines = []
     for i, a in enumerate(articles, 1):
         lines.append(
-            f"{i}. [{a.get("source", "Unknown")}] {a.get("title", "")}: {a.get("description", "")}"
+            f"{i}. [{a.get('source', 'Unknown')}] {a.get('title', '')}: {a.get('description', '')}"
         )
     return "\n".join(lines)
 
