@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import os
 from functools import lru_cache
+from collections import defaultdict
+from datetime import datetime, timezone
  
 from pinecone import Pinecone, ServerlessSpec
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -123,3 +125,28 @@ def fetch_recent_by_topic(topic: str, top_k:int = 50) -> list[dict]:
     )
     matches = results.get("matches", [])
     return [{"article_id": m["id"], **m["metadata"]} for m in matches]
+
+
+
+def fetch_articles_by_date(topic: str, top_k: int = 100) -> dict[str, list[dict]]:
+    """
+    Returns articles for a topic grouped by date string (e.g. '2026-04-13').
+    Sorted newest-first within each group.
+    """
+    articles = fetch_recent_by_topic(topic, top_k=top_k)
+    
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for article in articles:
+        published_at = article.get("published_at", "")
+        try:
+            date_key = datetime.fromisoformat(
+                published_at.replace("Z", "+00:00")
+            ).date().isoformat()
+        except (ValueError, AttributeError):
+            date_key = "Unknown date"
+        grouped[date_key].append(article)
+
+    for date_key in grouped:
+        grouped[date_key].sort(key=lambda a: a.get("published_at", ""), reverse=True)
+    
+    return dict(sorted(grouped.items(), reverse=True))
