@@ -13,6 +13,7 @@ import sys
  
 from news_analyst.agent.fetcher import Article, fetch_articles
 from news_analyst.embeddings.embedder import embed_text
+from news_analyst.pipelines.summarise import run_summarise
 from news_analyst.store.vector_store import is_duplicate, upsert_article
  
 logging.basicConfig(
@@ -108,7 +109,7 @@ def main():
 
     summary = run_ingest(args.topics)
 
-    print("\nSummary:")
+    print("\nIngest summary:")
     for topic, counts in summary.items():
         print(
             f"  {topic}: "
@@ -116,6 +117,11 @@ def main():
             f"{counts['duplicate']} duplicates skipped, "
             f"{counts['error']} errors"
         )
+
+    print("\nRunning sentiment classification and digest generation...")
+    digests = run_summarise(args.topics)
+    for d in digests:
+        print(f"  {d.topic}: {d.sentiment_label} ({d.mean_sentiment_score:+.3f})")
 
 if __name__ == "__main__":
     main()
