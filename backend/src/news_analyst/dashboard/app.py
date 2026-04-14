@@ -88,7 +88,7 @@ def _render_article_card(article: dict) -> None:
         colour = "#6c757d"
     
     title = article.get("title", "No title")
-    description = article.get("description", "No description available.")
+    summary_text = article.get("ai_summary") or article.get("description", "No description available.")
     url = article.get("url", "#")
     source = article.get("source", "Unknown source")
     published_at = article.get("published_at", "")
@@ -106,7 +106,7 @@ def _render_article_card(article: dict) -> None:
             <span style="font-weight: 600; font-size: 15px;">{title}</span>
             <span style="font-size: 12px; color: {colour}; font-weight: 600;">{badge}</span>
         </div>
-        <div style="font-size: 13px; color: #555; margin-bottom: 6px;">{description}</div>
+        <div style="font-size: 13px; color: #555; margin-bottom: 6px;">{summary_text}</div>
         <div style="font-size: 12px; color: #888;">
             {source} \u00b7 {time_str} \u00b7 <a href="{url}" target="_blank">Read full article \u2192</a>
         </div>

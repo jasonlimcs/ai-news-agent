@@ -114,6 +114,32 @@ def _build_summary_chain():
 
     return prompt | llm | StrOutputParser()
 
+def _build_article_summary_chain():
+    llm = ChatGroq(
+        model="llama-3.3-70b-versatile",
+        temperature=0,
+        api_key=os.environ["GROQ_API_KEY"],
+    )
+
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                "You are an expert news analyst. "
+                "Given an article title and description, write a concise 2-3 sentence "
+                "summary that captures the key facts. Be neutral and factual. "
+                "Do not invent information not present in the input.",
+            ),
+            (
+                "human",
+                "Title: {title}\nDescription: {description}\n\nSummarise this article.",
+            ),
+        ]
+    )
+
+    return prompt | llm | StrOutputParser()
+
+
 def _format_articles_for_prompt(articles: list[dict]) -> str:
     lines = []
     for i, a in enumerate(articles, 1):
@@ -168,6 +194,7 @@ def run_summarise(topics: list[str]) -> list[Digest]:
     
     """
     chain = _build_summary_chain()
+    article_chain = _build_article_summary_chain()
     digests: list[Digest] = []
 
     for topic in topics:
@@ -183,29 +210,43 @@ def run_summarise(topics: list[str]) -> list[Digest]:
         
         for article in stored_articles:
             sources.add(article.get("source", "Unknown"))
-            
+            needs_upsert = False
+            updated = dict(article)
+
             if float(article.get("sentiment_score", 0)) != 0:
-                current_scores.append(float(article.get("sentiment_score", 0)))
-                continue
+                current_scores.append(float(article["sentiment_score"]))
+            else:
+                text = f"{article.get('title', '')}. {article.get('description', '')}"
+                sentiment = classify_sentiment(text)
+                signed_score = (
+                    sentiment.score if sentiment.label == "POSITIVE" else -sentiment.score
+                )
+                current_scores.append(signed_score)
+                updated["sentiment_label"] = sentiment.label
+                updated["sentiment_score"] = signed_score
+                needs_upsert = True
 
-            text = f"{article.get('title', '')}. {article.get('description', '')}"
-            sentiment = classify_sentiment(text)
+            if not article.get("ai_summary"):
+                try:
+                    ai_summary = article_chain.invoke({
+                        "title": article.get("title", ""),
+                        "description": article.get("description", ""),
+                    })
+                    updated["ai_summary"] = ai_summary
+                    needs_upsert = True
+                    logger.debug("Generated AI summary for: %s", article.get("title", "")[:60])
+                except Exception:
+                    logger.warning("Failed to generate AI summary for: %s", article.get("title", "")[:60], exc_info=True)
 
-            signed_score = (
-                sentiment.score if sentiment.label == "POSITIVE" else -sentiment.score
-            )
-            current_scores.append(signed_score)
-
-            vector = embed_text(text)
-            upsert_article(
-                article_id=article.get("article_id", ""),
-                vector=vector,
-                metadata={
-                    **article,
-                    "sentiment_label": sentiment.label,
-                    "sentiment_score": signed_score,
-                }
-            )
+            if needs_upsert:
+                vector = embed_text(
+                    f"{article.get('title', '')}. {article.get('description', '')}"
+                )
+                upsert_article(
+                    article_id=article.get("article_id", ""),
+                    vector=vector,
+                    metadata=updated,
+                )
 
 
         if not current_scores:
