@@ -103,11 +103,11 @@ def _render_article_card(article: dict) -> None:
     st.markdown(f"""
     <div style="border-left: 4px solid {colour}; padding: 10px 16px; margin-bottom: 12px; background: #f8f9fa; border-radius: 4px;">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-            <span style="font-weight: 600; font-size: 15px;">{title}</span>
-            <span style="font-size: 12px; color: {colour}; font-weight: 600;">{badge}</span>
+            <span style="font-weight: 600; font-size: 18px;">{title}</span>
+            <span style="font-size: 14px; color: {colour}; font-weight: 600;">{badge}</span>
         </div>
-        <div style="font-size: 13px; color: #555; margin-bottom: 6px;">{summary_text}</div>
-        <div style="font-size: 12px; color: #888;">
+        <div style="font-size: 15px; color: #555; margin-bottom: 6px;">{summary_text}</div>
+        <div style="font-size: 13px; color: #888;">
             {source} \u00b7 {time_str} \u00b7 <a href="{url}" target="_blank">Read full article \u2192</a>
         </div>
     </div>
@@ -170,4 +170,74 @@ with tab_browse:
                 for article in articles:
                     _render_article_card(article)
 
+# ---- TAB 2: Digest & Trends ----
+with tab_digest:
+    digests: list[Digest] = st.session_state.get("digests", [])
 
+    if not digests:
+        st.info(
+            "No digests loaded yet. Configure your topics in the sidebar and click "
+            "**\U0001f504 Run pipeline now** to fetch and analyse the latest news."
+        )
+    else:
+        # --- Shift alerts ---
+        alerts = [d for d in digests if d.shift_detected]
+        if alerts:
+            for d in alerts:
+                direction = "more positive" if d.shift_delta > 0 else "more negative"
+                st.warning(
+                    f"**\u26a0 {d.topic}** \u2014 sentiment has shifted {direction} "
+                    f"(\u0394 {d.shift_delta:+.3f} vs. baseline)"
+                )
+            st.markdown("---")
+
+        # --- Topic metric cards ---
+        cols = st.columns(len(digests))
+        for col, digest in zip(cols, digests):
+            with col:
+                colour = _sentiment_colour(digest.sentiment_label)
+                st.markdown(
+                    f"<div style='border-left: 3px solid {colour}; padding-left: 12px;'>"
+                    f"<p style='margin:0; font-size:13px; color:#888;'>{digest.topic}</p>"
+                    f"<p style='margin:0; font-size:24px; font-weight:600;'>"
+                    f"{digest.sentiment_label}</p>"
+                    f"<p style='margin:0; font-size:14px; color:#888;'>"
+                    f"{digest.article_count} articles \u00b7 {len(digest.sources)} sources</p>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+
+        st.markdown("---")
+
+        # --- Per-topic digest panels ---
+        for digest in digests:
+            with st.expander(f"\U0001f4cb {digest.topic}", expanded=True):
+                left, right = st.columns([3, 2])
+
+                with left:
+                    st.markdown("**Digest**")
+                    st.write(digest.summary)
+                    st.caption(f"Sources: {', '.join(digest.sources)}")
+                    st.caption(
+                        f"Generated: {digest.generated_at[:19].replace('T', ' ')} UTC"
+                    )
+
+                with right:
+                    st.markdown("**Sentiment over time**")
+                    articles = fetch_recent_by_topic(digest.topic, top_k=50)
+                    fig = _build_sentiment_chart(articles, digest.topic)
+                    if fig.data:
+                        st.plotly_chart(
+                            fig,
+                            use_container_width=True,
+                            config={"displayModeBar": False},
+                        )
+                    else:
+                        st.caption("Not enough sentiment data to plot yet.")
+
+                    if digest.shift_detected:
+                        direction = "more positive" if digest.shift_delta > 0 else "more negative"
+                        st.warning(
+                            f"Sentiment shift detected \u2014 {direction} "
+                            f"(\u0394 {digest.shift_delta:+.3f})"
+                        )
