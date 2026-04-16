@@ -43,19 +43,21 @@ def run_pipeline() -> None:
         ingest_summary = run_ingest(topics)
         for topic, counts in ingest_summary.items():
             logger.info(
-                "Ingest - %s: %d stored, %d duplicates, %d errors",
-                topic, counts["stored"], counts["duplicate"], counts["error"],
+                "Ingest - %s: %d new clusters, %d joined, %d errors",
+                topic,
+                counts["new_cluster"],
+                counts["joined_cluster"],
+                counts["error"],
             )
-        
+
         digests = run_summarise(topics)
         for digest in digests:
-            shift_flag = " [SHIFT DETECTED]" if digest.shift_detected else ""
             logger.info(
-                "Digest - %s | sentiment: %s (%.3f)%s",
+                "Digest - %s | %d story clusters, sentiment: %s (%.3f)",
                 digest.topic,
+                len(digest.clusters),
                 digest.sentiment_label,
                 digest.mean_sentiment_score,
-                shift_flag,
             )
     except Exception as e:
         logger.exception("Error running pipeline: %s", e)

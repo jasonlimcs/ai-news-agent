@@ -1,46 +1,82 @@
+"""
+News Perspective Engine -- Streamlit dashboard
+
+Search-first interface: users type a topic, the app fetches articles,
+clusters them by story, and presents consolidated facts alongside
+differing source perspectives.
+"""
+
 from __future__ import annotations
 
 import os
+from datetime import datetime
 
 import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
-from datetime import date, datetime, timezone
 
 from news_analyst.pipelines.ingest import run_ingest
-from news_analyst.pipelines.summarise import Digest, run_summarise
-from news_analyst.store.vector_store import fetch_recent_by_topic, fetch_articles_by_date
+from news_analyst.pipelines.summarise import (
+    ClusterDigest,
+    TopicDigest,
+    run_summarise,
+)
+from news_analyst.store.vector_store import fetch_clusters_by_topic, fetch_recent_by_topic
 
 load_dotenv()
 
-DEFAULT_TOPICS = ["AI regulation", "semiconductor supply chain", "climate policy"]
+# ---------------------------------------------------------------------------
+# Page config
+# ---------------------------------------------------------------------------
 
 st.set_page_config(
-    page_title="News Analyst Agent",
-    page_icon="\U0001f4f0",
+    page_title="News Perspective Engine",
+    page_icon="\U0001f50d",
     layout="wide",
 )
 
+# ---------------------------------------------------------------------------
+# Minimal custom CSS
+# ---------------------------------------------------------------------------
+
+st.markdown(
+    """
+    <style>
+    .block-container { max-width: 960px; }
+    div[data-testid="stVerticalBlock"] > div { gap: 0.5rem; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
+_SENTIMENT_COLOURS = {
+    "POSITIVE": "#1D9E75",
+    "NEGATIVE": "#D85A30",
+    "NEUTRAL": "#888780",
+}
+
+
 def _sentiment_colour(label: str) -> str:
-    return {"POSITIVE": "#1D9E75", "NEGATIVE": "#D85A30", "NEUTRAL": "#888780"}.get(
-        label, "#888780"
-    )
+    return _SENTIMENT_COLOURS.get(label, "#888780")
 
 
-def _build_sentiment_chart(articles: list[dict], topic: str) -> go.Figure:
-    """Build a Plotly scatter chart of sentiment score over time for a topic."""
+def _sentiment_badge(label: str) -> str:
+    icons = {"POSITIVE": "\U0001f7e2", "NEGATIVE": "\U0001f534", "NEUTRAL": "\u26aa"}
+    default_icon = '\u26aa'
+    return f"{icons.get(label, default_icon)} {label}"
+
+
+def _build_sentiment_chart(articles: list[dict]) -> go.Figure:
     dated = [
         (a["published_at"], float(a.get("sentiment_score", 0)))
         for a in articles
         if a.get("published_at") and float(a.get("sentiment_score", 0)) != 0
     ]
     dated.sort(key=lambda x: x[0])
-
     if not dated:
         return go.Figure()
 
@@ -72,172 +108,224 @@ def _build_sentiment_chart(articles: list[dict], topic: str) -> go.Figure:
     )
     return fig
 
-def _render_article_card(article: dict) -> None:
-    sentiment_label = article.get("sentiment_label", "").upper()
-    sentiment_score = article.get("sentiment_score", 0.0)
-    
-    # Colour and emoji for the sentiment badge
-    if sentiment_label == "POSITIVE":
-        badge = "\U0001f7e2 POSITIVE"
-        colour = "#2d6a4f"
-    elif sentiment_label == "NEGATIVE":
-        badge = "\U0001f7e1 NEGATIVE"
-        colour = "#9d0208"
+
+# ---------------------------------------------------------------------------
+# Cluster card rendering
+# ---------------------------------------------------------------------------
+
+def _render_cluster_card(cluster: ClusterDigest) -> None:
+    colour = _sentiment_colour(cluster.sentiment_label)
+    badge = _sentiment_badge(cluster.sentiment_label)
+    sources_str = ", ".join(cluster.sources)
+
+    st.markdown(
+        f"<div style='border-left: 4px solid {colour}; padding: 2px 0 0 14px; "
+        f"margin-bottom: 4px;'>"
+        f"<span style='font-size:13px; color:#888;'>"
+        f"{cluster.article_count} articles \u00b7 {sources_str} \u00b7 {badge}"
+        f"</span></div>",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(f"**{cluster.headline}**")
+
+    st.markdown(cluster.consensus)
+
+    if cluster.perspectives:
+        st.markdown("**Differing perspectives**")
+        for p in cluster.perspectives:
+            p_colour = _sentiment_colour(p.sentiment_label)
+            st.markdown(
+                f"<div style='border-left: 3px solid {p_colour}; "
+                f"padding: 6px 12px; margin: 4px 0; "
+                f"background: #f8f9fa; border-radius: 4px;'>"
+                f"<strong>{p.source}</strong> "
+                f"<span style='color:{p_colour}; font-size:13px;'>"
+                f"{_sentiment_badge(p.sentiment_label)}</span>"
+                f"<br/><span style='font-size:15px; color:#444;'>{p.summary}</span>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
     else:
-        badge = "\U0001f7e5 NEUTRAL"
-        colour = "#6c757d"
-    
+        st.caption("All sources report the same angle on this story.")
+
+
+def _render_article_row(article: dict) -> None:
     title = article.get("title", "No title")
-    summary_text = article.get("ai_summary") or article.get("description", "No description available.")
     url = article.get("url", "#")
-    source = article.get("source", "Unknown source")
+    source = article.get("source", "Unknown")
     published_at = article.get("published_at", "")
-    
-    # Format time
+    summary_text = article.get("ai_summary") or article.get("description", "")
+    sentiment_label = (article.get("sentiment_label") or "NEUTRAL").upper()
+
     try:
         dt = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
-        time_str = dt.strftime("%I:%M %p")
+        time_str = dt.strftime("%b %d, %I:%M %p")
     except (ValueError, AttributeError):
         time_str = ""
-    
-    st.markdown(f"""
-    <div style="border-left: 4px solid {colour}; padding: 10px 16px; margin-bottom: 12px; background: #f8f9fa; border-radius: 4px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-            <span style="font-weight: 600; font-size: 18px;">{title}</span>
-            <span style="font-size: 14px; color: {colour}; font-weight: 600;">{badge}</span>
-        </div>
-        <div style="font-size: 15px; color: #555; margin-bottom: 6px;">{summary_text}</div>
-        <div style="font-size: 13px; color: #888;">
-            {source} \u00b7 {time_str} \u00b7 <a href="{url}" target="_blank">Read full article \u2192</a>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
 
+    colour = _sentiment_colour(sentiment_label)
 
-
-# ---------------------------------------------------------------------------
-# Sidebar
-# ---------------------------------------------------------------------------
-
-with st.sidebar:
-    st.header("Topics")
-    raw = st.text_area("One topic per line", value="AI regulation\nclimate policy")
-    topics = [t.strip() for t in raw.strip().splitlines() if t.strip()]
-    
-    if st.button("\U0001f504 Run pipeline now"):
-        with st.spinner("Fetching and ingesting articles..."):
-            run_ingest(topics)
-        with st.spinner("Summarising..."):
-            digests = run_summarise(topics)
-            st.session_state["digests"] = digests
-        st.success("Done!")
+    st.markdown(
+        f"<div style='border-left: 3px solid {colour}; padding: 8px 14px; "
+        f"margin-bottom: 8px; background: #f8f9fa; border-radius: 4px;'>"
+        f"<div style='font-weight:600; font-size:16px;'>{title}</div>"
+        f"<div style='font-size:14px; color:#555; margin:4px 0;'>{summary_text}</div>"
+        f"<div style='font-size:12px; color:#888;'>"
+        f"{source} \u00b7 {time_str} \u00b7 "
+        f"<a href='{url}' target='_blank'>Read full article \u2192</a>"
+        f"</div></div>",
+        unsafe_allow_html=True,
+    )
 
 
 # ---------------------------------------------------------------------------
-# Main display
+# Main UI
 # ---------------------------------------------------------------------------
 
-st.title("News Analyst Agent")
-st.caption("Multi-source news monitoring with sentiment shift detection.")
+st.title("\U0001f50d News Perspective Engine")
+st.caption(
+    "Type a topic to get a consolidated, multi-source view with differing perspectives highlighted."
+)
 
-# --- Tabs ---
-tab_browse, tab_digest = st.tabs(["Browse Articles", "Digest & Trends"])
+query = st.text_input(
+    "What topic are you interested in?",
+    placeholder='e.g. "US tariffs on China", "AI regulation", "climate policy"',
+)
 
-# ---- TAB 1: Browse Articles ----
-with tab_browse:
-    selected_topic = st.selectbox("Select topic", topics)
-    
-    articles_by_date = fetch_articles_by_date(selected_topic, top_k=100)
-    
-    if not articles_by_date:
-        st.info("No articles yet. Run the pipeline from the sidebar first.")
+if query:
+    cache_key = f"digest_{query}"
+
+    if cache_key not in st.session_state:
+        progress = st.empty()
+
+        progress.info("\U0001f4e1 Fetching articles from multiple sources\u2026")
+        run_ingest([query])
+
+        progress.info("\U0001f9e9 Clustering stories and analysing perspectives\u2026")
+        digests = run_summarise([query])
+        st.session_state[cache_key] = digests[0] if digests else None
+
+        progress.empty()
+
+    digest: TopicDigest | None = st.session_state.get(cache_key)
+
+    if digest is None:
+        st.warning("No articles found for this topic. Try a different query.")
     else:
-        for date_key, articles in articles_by_date.items():
-            # Human-friendly date label
-            try:
-                d = date.fromisoformat(date_key)
-                today = date.today()
-                if d == today:
-                    label = f"Today \u2014 {d.strftime('%d %b %Y')}"
-                elif (today - d).days == 1:
-                    label = f"Yesterday \u2014 {d.strftime('%d %b %Y')}"
-                else:
-                    label = d.strftime("%d %b %Y")
-            except ValueError:
-                label = date_key
-            
-            with st.expander(f"\U0001f4c5 {label}  ({len(articles)} articles)", expanded=(date_key == list(articles_by_date.keys())[0])):
-                for article in articles:
-                    _render_article_card(article)
-
-# ---- TAB 2: Digest & Trends ----
-with tab_digest:
-    digests: list[Digest] = st.session_state.get("digests", [])
-
-    if not digests:
-        st.info(
-            "No digests loaded yet. Configure your topics in the sidebar and click "
-            "**\U0001f504 Run pipeline now** to fetch and analyse the latest news."
+        # ---- Topic-level metrics ----
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Articles", digest.article_count)
+        col2.metric("Story clusters", len(digest.clusters))
+        col3.metric("Sources", len(digest.sources))
+        sentiment_colour = _sentiment_colour(digest.sentiment_label)
+        col4.markdown(
+            f"<div style='border-left: 3px solid {sentiment_colour}; padding-left: 10px;'>"
+            f"<p style='margin:0; font-size:12px; color:#888;'>Overall sentiment</p>"
+            f"<p style='margin:0; font-size:22px; font-weight:600;'>"
+            f"{digest.sentiment_label}</p></div>",
+            unsafe_allow_html=True,
         )
-    else:
-        # --- Shift alerts ---
-        alerts = [d for d in digests if d.shift_detected]
-        if alerts:
-            for d in alerts:
-                direction = "more positive" if d.shift_delta > 0 else "more negative"
-                st.warning(
-                    f"**\u26a0 {d.topic}** \u2014 sentiment has shifted {direction} "
-                    f"(\u0394 {d.shift_delta:+.3f} vs. baseline)"
-                )
-            st.markdown("---")
 
-        # --- Topic metric cards ---
-        cols = st.columns(len(digests))
-        for col, digest in zip(cols, digests):
-            with col:
-                colour = _sentiment_colour(digest.sentiment_label)
-                st.markdown(
-                    f"<div style='border-left: 3px solid {colour}; padding-left: 12px;'>"
-                    f"<p style='margin:0; font-size:13px; color:#888;'>{digest.topic}</p>"
-                    f"<p style='margin:0; font-size:24px; font-weight:600;'>"
-                    f"{digest.sentiment_label}</p>"
-                    f"<p style='margin:0; font-size:14px; color:#888;'>"
-                    f"{digest.article_count} articles \u00b7 {len(digest.sources)} sources</p>"
-                    f"</div>",
-                    unsafe_allow_html=True,
-                )
+        if digest.shift_detected:
+            direction = "more positive" if digest.shift_delta > 0 else "more negative"
+            st.warning(
+                f"**Sentiment shift detected** \u2014 coverage is trending {direction} "
+                f"(\u0394 {digest.shift_delta:+.3f} vs. baseline)"
+            )
 
         st.markdown("---")
 
-        # --- Per-topic digest panels ---
-        for digest in digests:
-            with st.expander(f"\U0001f4cb {digest.topic}", expanded=True):
-                left, right = st.columns([3, 2])
+        # ---- Tabs: Story Clusters | All Articles | Sentiment ----
+        tab_clusters, tab_articles, tab_sentiment = st.tabs(
+            ["Story Clusters", "All Articles", "Sentiment Trends"]
+        )
 
-                with left:
-                    st.markdown("**Digest**")
-                    st.write(digest.summary)
-                    st.caption(f"Sources: {', '.join(digest.sources)}")
-                    st.caption(
-                        f"Generated: {digest.generated_at[:19].replace('T', ' ')} UTC"
+        # -- Tab 1: Story clusters --
+        with tab_clusters:
+            if not digest.clusters:
+                st.info("No story clusters to display.")
+            for cluster in digest.clusters:
+                with st.expander(
+                    f"\U0001f4f0 {cluster.headline}  "
+                    f"({cluster.article_count} articles, {len(cluster.sources)} sources)",
+                    expanded=True,
+                ):
+                    _render_cluster_card(cluster)
+
+                    # Nested expander for raw articles in this cluster
+                    cluster_articles = fetch_clusters_by_topic(query).get(
+                        cluster.cluster_id, []
                     )
+                    if cluster_articles:
+                        with st.expander(
+                            f"View {len(cluster_articles)} individual articles"
+                        ):
+                            for art in cluster_articles:
+                                _render_article_row(art)
 
-                with right:
-                    st.markdown("**Sentiment over time**")
-                    articles = fetch_recent_by_topic(digest.topic, top_k=50)
-                    fig = _build_sentiment_chart(articles, digest.topic)
-                    if fig.data:
-                        st.plotly_chart(
-                            fig,
-                            use_container_width=True,
-                            config={"displayModeBar": False},
-                        )
-                    else:
-                        st.caption("Not enough sentiment data to plot yet.")
+        # -- Tab 2: All articles flat --
+        with tab_articles:
+            all_articles = fetch_recent_by_topic(query, top_k=100)
+            if not all_articles:
+                st.info("No articles stored yet.")
+            else:
+                for art in all_articles:
+                    _render_article_row(art)
 
-                    if digest.shift_detected:
-                        direction = "more positive" if digest.shift_delta > 0 else "more negative"
-                        st.warning(
-                            f"Sentiment shift detected \u2014 {direction} "
-                            f"(\u0394 {digest.shift_delta:+.3f})"
+        # -- Tab 3: Sentiment over time --
+        with tab_sentiment:
+            all_articles = fetch_recent_by_topic(query, top_k=100)
+            fig = _build_sentiment_chart(all_articles)
+            if fig.data:
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    config={"displayModeBar": False},
+                )
+            else:
+                st.caption("Not enough sentiment data to plot yet.")
+
+            st.markdown("**Sentiment by source**")
+            source_map: dict[str, list[float]] = {}
+            for a in all_articles:
+                s = float(a.get("sentiment_score", 0))
+                if s != 0:
+                    source_map.setdefault(a.get("source", "Unknown"), []).append(s)
+
+            if source_map:
+                import statistics
+
+                cols = st.columns(min(len(source_map), 4))
+                for idx, (src, scores) in enumerate(sorted(source_map.items())):
+                    mean = statistics.mean(scores)
+                    label = (
+                        "POSITIVE" if mean > 0.1
+                        else "NEGATIVE" if mean < -0.1
+                        else "NEUTRAL"
+                    )
+                    colour = _sentiment_colour(label)
+                    with cols[idx % len(cols)]:
+                        st.markdown(
+                            f"<div style='border-left:3px solid {colour}; "
+                            f"padding-left:10px; margin-bottom:8px;'>"
+                            f"<strong>{src}</strong><br/>"
+                            f"<span style='color:{colour}; font-size:18px; "
+                            f"font-weight:600;'>{mean:+.3f}</span> "
+                            f"<span style='font-size:13px; color:#888;'>"
+                            f"({len(scores)} articles)</span></div>",
+                            unsafe_allow_html=True,
                         )
+            else:
+                st.caption("No per-source sentiment data available yet.")
+
+else:
+    st.markdown(
+        "<div style='text-align:center; padding: 60px 0; color: #888;'>"
+        "<p style='font-size: 48px; margin: 0;'>\U0001f4f0</p>"
+        "<p style='font-size: 18px;'>Enter a topic above to get started</p>"
+        "<p style='font-size: 14px;'>The engine will fetch articles from multiple sources, "
+        "cluster them by story, and highlight where sources agree and diverge.</p>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
