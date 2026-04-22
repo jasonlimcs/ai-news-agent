@@ -1,13 +1,13 @@
 """
-Summarisation pipeline  --  perspective-aware, cluster-level
+Summarisation pipeline -- investigative, claim-level analysis
 
 For each topic:
-1. Loads recent articles from Pinecone grouped by story cluster
+1. Loads recent articles from Pinecone and clusters them by story
 2. Runs HuggingFace sentiment classification per article (cached)
-3. Updates Pinecone metadata with sentiment results
-4. Builds a structured perspective summary for each cluster via LangChain
-5. Detects whether overall topic sentiment has shifted
-6. Returns a TopicDigest containing ClusterDigest objects for the frontend
+3. Extracts factual claims per cluster, tracking which sources report each
+4. Runs the Coverage Scout agent to investigate under-reported claims
+5. Detects topic-level sentiment shift
+6. Returns a TopicDigest with rich ClusterDigest objects for the frontend
 """
 
 from __future__ import annotations
@@ -18,12 +18,12 @@ import statistics
 from datetime import datetime, timezone
 from typing import Literal
 
-from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 from transformers import pipeline as hf_pipeline
 
+from news_analyst.agent.analyst import extract_claims, run_coverage_scout
 from news_analyst.embeddings.embedder import embed_text
 from news_analyst.store.vector_store import (
     cluster_articles,
@@ -55,12 +55,40 @@ class SourcePerspective(BaseModel):
     sentiment_score: float = 0.0
 
 
+class FactualClaim(BaseModel):
+    """A single factual statement with source attribution."""
+    claim: str
+    sources: list[str]
+    is_contested: bool = False
+
+
+class ClaimContradiction(BaseModel):
+    """Two sources making conflicting claims."""
+    claim_a: str
+    source_a: str
+    claim_b: str
+    source_b: str
+    explanation: str
+
+
+class ScoutFinding(BaseModel):
+    """Result of the Coverage Scout investigating an under-reported claim."""
+    gap_description: str
+    search_query: str
+    articles_found: int = 0
+    corroborated: bool | None = None
+    summary: str = ""
+
+
 class ClusterDigest(BaseModel):
-    """Structured summary for a single story cluster."""
+    """Structured investigative summary for a single story cluster."""
     cluster_id: str
     headline: str
-    consensus: str
-    perspectives: list[SourcePerspective]
+    key_facts: str
+    claims: list[FactualClaim] = []
+    contradictions: list[ClaimContradiction] = []
+    scout_findings: list[ScoutFinding] = []
+    perspectives: list[SourcePerspective] = []
     article_count: int
     sources: list[str]
     mean_sentiment_score: float = 0.0
@@ -112,7 +140,7 @@ def classify_sentiment(text: str) -> SentimentResult:
 
 
 # ---------------------------------------------------------------------------
-# LLM chains
+# LLM chains (article-level summary only; cluster analysis moved to analyst)
 # ---------------------------------------------------------------------------
 
 def _get_llm():
@@ -121,41 +149,6 @@ def _get_llm():
         temperature=0,
         api_key=os.environ["GROQ_API_KEY"],
     )
-
-
-def _build_cluster_summary_chain():
-    """Chain that produces a structured JSON perspective summary per cluster."""
-    llm = _get_llm()
-
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            (
-                "system",
-                "You are an expert news analyst. You receive a set of articles "
-                "from different sources that all cover the same story or event.\n\n"
-                "Produce a JSON object with exactly these keys:\n"
-                '  "headline": a neutral, factual headline for this story (one sentence),\n'
-                '  "consensus": 2-3 sentences describing the facts ALL sources agree on,\n'
-                '  "perspectives": an array of objects, one per source that offers a '
-                "distinct angle. Each object has:\n"
-                '      "source": the outlet name,\n'
-                '      "summary": 1-2 sentences describing what this source uniquely '
-                "emphasises, downplays, or adds that others do not.\n\n"
-                "Rules:\n"
-                "- Only include a perspective entry when a source genuinely differs "
-                "from the consensus. If all sources say the same thing, return an "
-                "empty perspectives array.\n"
-                "- Do NOT invent information not present in the articles.\n"
-                "- Return ONLY valid JSON, no markdown fences.",
-            ),
-            (
-                "human",
-                "Articles:\n{articles_text}\n\nProduce the JSON now.",
-            ),
-        ]
-    )
-
-    return prompt | llm | JsonOutputParser()
 
 
 def _build_article_summary_chain():
@@ -180,16 +173,6 @@ def _build_article_summary_chain():
     )
 
     return prompt | llm | StrOutputParser()
-
-
-def _format_cluster_articles(articles: list[dict]) -> str:
-    lines = []
-    for i, a in enumerate(articles, 1):
-        lines.append(
-            f"{i}. [{a.get('source', 'Unknown')}] "
-            f"{a.get('title', '')}: {a.get('description', '')}"
-        )
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -287,22 +270,20 @@ def run_summarise(
     topics: list[str],
     precomputed_clusters: dict[str, dict[str, list[dict]]] | None = None,
 ) -> list[TopicDigest]:
-    """Run the perspective-aware summarisation pipeline.
+    """Run the investigative analysis pipeline.
 
-    Args:
-        topics: List of topic strings to summarise.
-        precomputed_clusters: Optional mapping of
-            ``{topic: {cluster_id: [articles]}}``.  When provided the
-            pipeline skips fetching / clustering for that topic and uses
-            the given clusters directly.  This lets callers (e.g. the
-            dashboard) share a single clustering pass.
+    For each topic:
+      - Fetches articles and clusters them by story
+      - Classifies sentiment per article
+      - Extracts factual claims per cluster (which sources report what)
+      - Runs the Coverage Scout to investigate under-reported claims
+      - Detects topic-level sentiment shift
     """
-    cluster_chain = _build_cluster_summary_chain()
     article_chain = _build_article_summary_chain()
     digests: list[TopicDigest] = []
 
     for topic in topics:
-        logger.info("--- Summarising topic: '%s' ---", topic)
+        logger.info("--- Analysing topic: '%s' ---", topic)
 
         if precomputed_clusters and topic in precomputed_clusters:
             clusters = precomputed_clusters[topic]
@@ -334,32 +315,57 @@ def run_summarise(
                 all_scores.append(score)
                 source_scores.setdefault(source, []).append(score)
 
-            # Build perspective summary via LLM
-            articles_text = _format_cluster_articles(articles)
-            try:
-                parsed = cluster_chain.invoke({"articles_text": articles_text})
-            except Exception:
-                logger.warning(
-                    "LLM cluster summary failed for cluster %s, using fallback",
-                    cluster_id,
-                    exc_info=True,
-                )
-                parsed = {
-                    "headline": articles[0].get("title", "Unknown story"),
-                    "consensus": articles[0].get("description", ""),
-                    "perspectives": [],
-                }
+            # --- Claim extraction ---
+            logger.info("Extracting claims for cluster %s (%d articles)", cluster_id, len(articles))
+            claim_result = extract_claims(articles)
 
-            # Merge per-source sentiment into perspectives
+            claims = [
+                FactualClaim(
+                    claim=c.get("claim", ""),
+                    sources=c.get("sources", []),
+                    is_contested=c.get("is_contested", False),
+                )
+                for c in claim_result.get("claims", [])
+            ]
+
+            contradictions = [
+                ClaimContradiction(
+                    claim_a=ct.get("claim_a", ""),
+                    source_a=ct.get("source_a", ""),
+                    claim_b=ct.get("claim_b", ""),
+                    source_b=ct.get("source_b", ""),
+                    explanation=ct.get("explanation", ""),
+                )
+                for ct in claim_result.get("contradictions", [])
+            ]
+
+            headline = claim_result.get("headline", "") or articles[0].get("title", "")
+            key_facts = claim_result.get("key_facts", "")
+
+            # --- Coverage Scout ---
+            raw_claims = claim_result.get("claims", [])
+            logger.info("Running coverage scout for cluster %s", cluster_id)
+            scout_raw = run_coverage_scout(raw_claims)
+
+            scout_findings = [
+                ScoutFinding(
+                    gap_description=sf.get("gap_description", ""),
+                    search_query=sf.get("search_query", ""),
+                    articles_found=sf.get("articles_found", 0),
+                    corroborated=sf.get("corroborated"),
+                    summary=sf.get("summary", ""),
+                )
+                for sf in scout_raw
+            ]
+
+            # Build per-source perspective from sentiment scores
             perspectives: list[SourcePerspective] = []
-            for p in parsed.get("perspectives", []):
-                src = p.get("source", "")
-                src_scores = source_scores.get(src, [])
-                src_mean = statistics.mean(src_scores) if src_scores else 0.0
+            for src, scores in sorted(source_scores.items()):
+                src_mean = statistics.mean(scores) if scores else 0.0
                 perspectives.append(
                     SourcePerspective(
                         source=src,
-                        summary=p.get("summary", ""),
+                        summary="",
                         sentiment_label=_score_to_label(src_mean),
                         sentiment_score=round(src_mean, 4),
                     )
@@ -372,8 +378,11 @@ def run_summarise(
             cluster_digests.append(
                 ClusterDigest(
                     cluster_id=cluster_id,
-                    headline=parsed.get("headline", ""),
-                    consensus=parsed.get("consensus", ""),
+                    headline=headline,
+                    key_facts=key_facts,
+                    claims=claims,
+                    contradictions=contradictions,
+                    scout_findings=scout_findings,
                     perspectives=perspectives,
                     article_count=len(articles),
                     sources=sorted({a.get("source", "Unknown") for a in articles}),

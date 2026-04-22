@@ -1,14 +1,15 @@
 """
 News Perspective Engine -- Streamlit dashboard
 
-Search-first interface: users type a topic, the app fetches articles,
-clusters them by story, and presents consolidated facts alongside
-differing source perspectives.
+Search-first interface with investigative analysis: users type a topic,
+the app fetches articles, clusters them by story, extracts factual claims
+with source attribution, and runs a Coverage Scout to investigate gaps.
 """
 
 from __future__ import annotations
 
 import os
+import statistics
 from datetime import datetime
 
 import plotly.graph_objects as go
@@ -35,14 +36,10 @@ st.set_page_config(
     layout="wide",
 )
 
-# ---------------------------------------------------------------------------
-# Minimal custom CSS
-# ---------------------------------------------------------------------------
-
 st.markdown(
     """
     <style>
-    .block-container { max-width: 960px; }
+    .block-container { max-width: 1000px; }
     div[data-testid="stVerticalBlock"] > div { gap: 0.5rem; }
     </style>
     """,
@@ -66,8 +63,7 @@ def _sentiment_colour(label: str) -> str:
 
 def _sentiment_badge(label: str) -> str:
     icons = {"POSITIVE": "\U0001f7e2", "NEGATIVE": "\U0001f534", "NEUTRAL": "\u26aa"}
-    default_icon = '\u26aa'
-    return f"{icons.get(label, default_icon)} {label}"
+    return f"{icons.get(label, chr(0x26aa))} {label}"
 
 
 def _build_sentiment_chart(articles: list[dict]) -> go.Figure:
@@ -110,10 +106,13 @@ def _build_sentiment_chart(articles: list[dict]) -> go.Figure:
 
 
 # ---------------------------------------------------------------------------
-# Cluster card rendering
+# Cluster card rendering -- investigative layout
 # ---------------------------------------------------------------------------
 
-def _render_cluster_card(cluster: ClusterDigest) -> None:
+def _render_cluster_card(
+    cluster: ClusterDigest,
+    articles_in_cluster: list[dict],
+) -> None:
     colour = _sentiment_colour(cluster.sentiment_label)
     badge = _sentiment_badge(cluster.sentiment_label)
     sources_str = ", ".join(cluster.sources)
@@ -127,27 +126,99 @@ def _render_cluster_card(cluster: ClusterDigest) -> None:
         unsafe_allow_html=True,
     )
 
-    st.markdown(f"**{cluster.headline}**")
+    # -- Key facts --
+    if cluster.key_facts:
+        st.markdown(f"**Key facts** \u2014 {cluster.key_facts}")
 
-    st.markdown(cluster.consensus)
+    # -- Claims matrix --
+    if cluster.claims:
+        st.markdown("**Claims matrix** \u2014 which sources report which facts")
 
-    if cluster.perspectives:
-        st.markdown("**Differing perspectives**")
-        for p in cluster.perspectives:
-            p_colour = _sentiment_colour(p.sentiment_label)
+        all_sources = cluster.sources
+        exclusive_claims = [c for c in cluster.claims if len(c.sources) == 1]
+        shared_claims = [c for c in cluster.claims if len(c.sources) > 1]
+
+        for claim in shared_claims + exclusive_claims:
+            is_exclusive = len(claim.sources) == 1
+            contested_icon = " \u26a0\ufe0f" if claim.is_contested else ""
+
+            if is_exclusive:
+                bg = "#fff3cd"
+                border = "#ffc107"
+                label = f"EXCLUSIVE ({claim.sources[0]})"
+            else:
+                bg = "#f8f9fa"
+                border = "#dee2e6"
+                label = ", ".join(claim.sources)
+
+            checks = ""
+            for src in all_sources:
+                if src in claim.sources:
+                    checks += f"<span style='color:#1D9E75; margin-right:6px;' title='{src}'>\u2713</span>"
+                else:
+                    checks += f"<span style='color:#ccc; margin-right:6px;' title='{src}'>\u2717</span>"
+
             st.markdown(
-                f"<div style='border-left: 3px solid {p_colour}; "
-                f"padding: 6px 12px; margin: 4px 0; "
-                f"background: #f8f9fa; border-radius: 4px;'>"
-                f"<strong>{p.source}</strong> "
-                f"<span style='color:{p_colour}; font-size:13px;'>"
-                f"{_sentiment_badge(p.sentiment_label)}</span>"
-                f"<br/><span style='font-size:15px; color:#444;'>{p.summary}</span>"
+                f"<div style='border-left: 3px solid {border}; padding: 6px 12px; "
+                f"margin: 3px 0; background: {bg}; border-radius: 4px; "
+                f"font-size: 14px;'>"
+                f"<div>{claim.claim}{contested_icon}</div>"
+                f"<div style='font-size: 12px; color: #888; margin-top: 2px;'>"
+                f"{checks} {label}</div>"
                 f"</div>",
                 unsafe_allow_html=True,
             )
-    else:
-        st.caption("All sources report the same angle on this story.")
+
+    # -- Contradictions --
+    if cluster.contradictions:
+        st.markdown("**Contradictions** \u2014 where sources directly disagree")
+        for ct in cluster.contradictions:
+            st.markdown(
+                f"<div style='border-left: 3px solid #D85A30; padding: 6px 12px; "
+                f"margin: 3px 0; background: #fdf0ed; border-radius: 4px; "
+                f"font-size: 14px;'>"
+                f"<strong>{ct.source_a}:</strong> {ct.claim_a}<br/>"
+                f"<strong>{ct.source_b}:</strong> {ct.claim_b}<br/>"
+                f"<span style='font-size: 13px; color: #888;'>{ct.explanation}</span>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+    # -- Coverage Scout findings --
+    if cluster.scout_findings:
+        st.markdown("**Coverage Scout** \u2014 investigating under-reported claims")
+        for sf in cluster.scout_findings:
+            if sf.corroborated is True:
+                icon = "\U0001f7e2"
+                status = "Corroborated"
+                border_c = "#1D9E75"
+            elif sf.corroborated is False:
+                icon = "\U0001f534"
+                status = "Contradicted"
+                border_c = "#D85A30"
+            else:
+                icon = "\u26aa"
+                status = "No additional coverage found"
+                border_c = "#888780"
+
+            st.markdown(
+                f"<div style='border-left: 3px solid {border_c}; padding: 6px 12px; "
+                f"margin: 3px 0; background: #f0f4f8; border-radius: 4px; "
+                f"font-size: 14px;'>"
+                f"<div>{icon} <strong>{status}</strong> \u2014 {sf.gap_description}</div>"
+                f"<div style='font-size: 13px; color: #555; margin-top: 2px;'>"
+                f"{sf.summary}</div>"
+                f"<div style='font-size: 12px; color: #888; margin-top: 2px;'>"
+                f"Searched: \"{sf.search_query}\" \u00b7 {sf.articles_found} articles found"
+                f"</div></div>",
+                unsafe_allow_html=True,
+            )
+
+    # -- Individual articles --
+    if articles_in_cluster:
+        with st.expander(f"View {len(articles_in_cluster)} individual articles"):
+            for art in articles_in_cluster:
+                _render_article_row(art)
 
 
 def _render_article_row(article: dict) -> None:
@@ -185,17 +256,17 @@ def _render_article_row(article: dict) -> None:
 
 st.title("\U0001f50d News Perspective Engine")
 st.caption(
-    "Type a topic to get a consolidated, multi-source view with differing perspectives highlighted."
+    "Type a topic to get an investigative briefing: factual claims cross-referenced "
+    "across sources, contradictions highlighted, and under-reported angles investigated."
 )
 
 query = st.text_input(
     "What topic are you interested in?",
-    placeholder='e.g. "US tariffs on China", "AI regulation", "climate policy"',
+    placeholder='e.g. "US-Iran negotiations", "AI regulation", "climate policy"',
 )
 
 if query:
     cache_key = f"digest_{query}"
-
     clusters_key = f"clusters_{query}"
 
     if cache_key not in st.session_state:
@@ -204,11 +275,12 @@ if query:
         progress.info("\U0001f4e1 Fetching articles from multiple sources\u2026")
         run_ingest([query])
 
-        progress.info("\U0001f9e9 Clustering stories and analysing perspectives\u2026")
+        progress.info("\U0001f9e9 Clustering stories\u2026")
         all_articles = fetch_recent_by_topic(query, top_k=100)
         clusters_map = cluster_articles(all_articles)
         st.session_state[clusters_key] = clusters_map
 
+        progress.info("\U0001f50e Extracting claims and investigating gaps\u2026")
         digests = run_summarise(
             [query], precomputed_clusters={query: clusters_map}
         )
@@ -217,7 +289,6 @@ if query:
         progress.empty()
 
     clusters_map: dict[str, list[dict]] = st.session_state.get(clusters_key, {})
-
     digest: TopicDigest | None = st.session_state.get(cache_key)
 
     if digest is None:
@@ -241,38 +312,31 @@ if query:
             direction = "more positive" if digest.shift_delta > 0 else "more negative"
             st.warning(
                 f"**Sentiment shift detected** \u2014 coverage is trending {direction} "
-                f"(\u0394 {digest.shift_delta:+.3f} vs. baseline)"
+                f"(\u0394 {digest.shift_delta:+.003f} vs. baseline)"
             )
 
         st.markdown("---")
 
-        # ---- Tabs: Story Clusters | All Articles | Sentiment ----
-        tab_clusters, tab_articles, tab_sentiment = st.tabs(
-            ["Story Clusters", "All Articles", "Sentiment Trends"]
+        # ---- Tabs ----
+        tab_investigation, tab_articles, tab_sentiment = st.tabs(
+            ["Investigation", "All Articles", "Sentiment Trends"]
         )
 
-        # -- Tab 1: Story clusters --
-        with tab_clusters:
+        # -- Tab 1: Investigation (claims matrix per cluster) --
+        with tab_investigation:
             if not digest.clusters:
                 st.info("No story clusters to display.")
+
             for cluster in digest.clusters:
                 with st.expander(
                     f"\U0001f4f0 {cluster.headline}  "
                     f"({cluster.article_count} articles, {len(cluster.sources)} sources)",
                     expanded=True,
                 ):
-                    _render_cluster_card(cluster)
-
-                    # Nested expander for raw articles in this cluster
                     articles_in_cluster = clusters_map.get(
                         cluster.cluster_id, []
                     )
-                    if articles_in_cluster:
-                        with st.expander(
-                            f"View {len(articles_in_cluster)} individual articles"
-                        ):
-                            for art in articles_in_cluster:
-                                _render_article_row(art)
+                    _render_cluster_card(cluster, articles_in_cluster)
 
         # -- Tab 2: All articles flat --
         with tab_articles:
@@ -304,8 +368,6 @@ if query:
                     source_map.setdefault(a.get("source", "Unknown"), []).append(s)
 
             if source_map:
-                import statistics
-
                 cols = st.columns(min(len(source_map), 4))
                 for idx, (src, scores) in enumerate(sorted(source_map.items())):
                     mean = statistics.mean(scores)
@@ -332,10 +394,11 @@ if query:
 else:
     st.markdown(
         "<div style='text-align:center; padding: 60px 0; color: #888;'>"
-        "<p style='font-size: 48px; margin: 0;'>\U0001f4f0</p>"
+        "<p style='font-size: 48px; margin: 0;'>\U0001f50d</p>"
         "<p style='font-size: 18px;'>Enter a topic above to get started</p>"
-        "<p style='font-size: 14px;'>The engine will fetch articles from multiple sources, "
-        "cluster them by story, and highlight where sources agree and diverge.</p>"
+        "<p style='font-size: 14px;'>The engine fetches articles from 20 reputable sources, "
+        "extracts factual claims, cross-references them, and sends an AI investigator "
+        "to search for what's missing from the coverage.</p>"
         "</div>",
         unsafe_allow_html=True,
     )
