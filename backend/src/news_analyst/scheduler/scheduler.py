@@ -43,10 +43,9 @@ def run_pipeline() -> None:
         ingest_summary = run_ingest(topics)
         for topic, counts in ingest_summary.items():
             logger.info(
-                "Ingest - %s: %d new clusters, %d joined, %d errors",
+                "Ingest - %s: %d stored, %d errors",
                 topic,
-                counts["new_cluster"],
-                counts["joined_cluster"],
+                counts["stored"],
                 counts["error"],
             )
 

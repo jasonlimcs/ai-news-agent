@@ -6,12 +6,13 @@ The agent receives a topic string and uses NewsAPI to retrieve relevant articles
 """
 
 from __future__ import annotations
- 
+
 import hashlib
 import logging
 import os
 from datetime import datetime, timezone
- 
+
+import numpy as np
 from langchain_classic.agents import AgentExecutor, create_tool_calling_agent
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.tools import tool
@@ -19,8 +20,33 @@ from langchain_groq import ChatGroq
 from newsapi import NewsApiClient
 from pydantic import BaseModel, Field
 from tenacity import retry, stop_after_attempt, wait_exponential
- 
+
 logger = logging.getLogger(__name__)
+
+RELEVANCE_THRESHOLD = float(os.environ.get("RELEVANCE_THRESHOLD", "0.35"))
+
+TRUSTED_DOMAINS = ",".join([
+    "reuters.com",
+    "apnews.com",
+    "bbc.co.uk",
+    "nytimes.com",
+    "washingtonpost.com",
+    "theguardian.com",
+    "aljazeera.com",
+    "bloomberg.com",
+    "wsj.com",
+    "economist.com",
+    "ft.com",
+    "cnn.com",
+    "nbcnews.com",
+    "abcnews.go.com",
+    "cbsnews.com",
+    "politico.com",
+    "thehill.com",
+    "npr.org",
+    "bbc.com",
+    "france24.com",
+])
 
 # Data model
 
@@ -50,6 +76,7 @@ def _make_id(url: str) -> str:
 def search_news(query: str) -> list[dict]:
     """
     Search NewsAPI for recent articles matching the query.
+    Returns up to 10 articles sorted by relevancy.
     """
     client = NewsApiClient(api_key=os.environ['NEWSAPI_KEY'])
 
@@ -59,11 +86,14 @@ def search_news(query: str) -> list[dict]:
         reraise=True
     )
     def _call() -> dict:
-        return client.get_everything(q=query,
-                                    language="en",
-                                    sort_by="publishedAt",
-                                    page_size=5)
-    
+        return client.get_everything(
+            q=query,
+            domains=TRUSTED_DOMAINS,
+            language="en",
+            sort_by="relevancy",
+            page_size=10,
+        )
+
     response = _call()
     articles = response.get("articles", [])
 
@@ -103,14 +133,18 @@ def _build_agent() -> AgentExecutor:
                 "system",
                 (
                     "You are a news research assistant. "
-                    "When given a topic, call the search_news tool multiple times "
-                    "with different, specific query strings to get broad coverage. "
-                    "For example, for 'AI regulation' you might search for "
-                    "'EU AI Act 2024', 'US AI policy executive order', and "
-                    "'China artificial intelligence regulation'. "
-                    "Aim for 2-4 targeted sub-queries per topic. "
-                    "Do not answer from memory. Always use the tool."
-                )
+                    "When given a topic, search for recent news articles.\n\n"
+                    "Rules:\n"
+                    "1. ALWAYS make your first search the user's exact topic as-is.\n"
+                    "2. Then make 1-3 additional searches that are closely related "
+                    "variations or subtopics -- NOT tangential rewrites. Every "
+                    "sub-query must clearly be about the same subject.\n"
+                    "   Example for 'Clarity Act': good sub-queries are "
+                    "'Clarity Act Canada', 'Clarity Act legislation'. "
+                    "Bad sub-queries are 'Canada politics' or 'Quebec referendum' "
+                    "because they are too broad and will return irrelevant articles.\n"
+                    "3. Do not answer from memory. Always use the tool."
+                ),
             ),
             ("human", "Find recent news articles covering this topic: {topic}"),
             ("placeholder", "{agent_scratchpad}"),
@@ -123,7 +157,16 @@ def _build_agent() -> AgentExecutor:
 
 # interface
 
-def fetch_articles(topic:str) -> list[Article]:
+def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    denom = np.linalg.norm(a) * np.linalg.norm(b)
+    if denom == 0:
+        return 0.0
+    return float(np.dot(a, b) / denom)
+
+
+def fetch_articles(topic: str) -> list[Article]:
+    from news_analyst.embeddings.embedder import embed_text, embed_batch
+
     agent = _build_agent()
     result = agent.invoke({"topic": topic})
 
@@ -169,5 +212,31 @@ def fetch_articles(topic:str) -> list[Article]:
         topic,
         len(result.get("intermediate_steps", [])),
     )
-    return articles
+
+    if not articles:
+        return articles
+
+    # Post-fetch relevance filter: drop articles whose embedding is too
+    # far from the original topic query.
+    topic_vec = np.array(embed_text(topic))
+    article_texts = [a.embeddable_text for a in articles]
+    article_vecs = [np.array(v) for v in embed_batch(article_texts)]
+
+    filtered: list[Article] = []
+    for article, vec in zip(articles, article_vecs):
+        sim = _cosine_similarity(topic_vec, vec)
+        if sim >= RELEVANCE_THRESHOLD:
+            filtered.append(article)
+        else:
+            logger.debug(
+                "Filtered out (sim=%.3f): %s", sim, article.title[:60]
+            )
+
+    logger.info(
+        "Relevance filter: kept %d / %d articles (threshold=%.2f)",
+        len(filtered),
+        len(articles),
+        RELEVANCE_THRESHOLD,
+    )
+    return filtered
 

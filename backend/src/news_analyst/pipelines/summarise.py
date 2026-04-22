@@ -26,7 +26,7 @@ from transformers import pipeline as hf_pipeline
 
 from news_analyst.embeddings.embedder import embed_text
 from news_analyst.store.vector_store import (
-    fetch_clusters_by_topic,
+    cluster_articles,
     fetch_recent_by_topic,
     upsert_article,
 )
@@ -283,14 +283,19 @@ def _score_to_label(score: float) -> Literal["POSITIVE", "NEGATIVE", "NEUTRAL"]:
 # Public API
 # ---------------------------------------------------------------------------
 
-def run_summarise(topics: list[str]) -> list[TopicDigest]:
+def run_summarise(
+    topics: list[str],
+    precomputed_clusters: dict[str, dict[str, list[dict]]] | None = None,
+) -> list[TopicDigest]:
     """Run the perspective-aware summarisation pipeline.
 
-    For each topic:
-      - Fetches articles grouped by cluster
-      - Classifies sentiment per article
-      - Generates a structured perspective summary per cluster
-      - Detects topic-level sentiment shift
+    Args:
+        topics: List of topic strings to summarise.
+        precomputed_clusters: Optional mapping of
+            ``{topic: {cluster_id: [articles]}}``.  When provided the
+            pipeline skips fetching / clustering for that topic and uses
+            the given clusters directly.  This lets callers (e.g. the
+            dashboard) share a single clustering pass.
     """
     cluster_chain = _build_cluster_summary_chain()
     article_chain = _build_article_summary_chain()
@@ -299,7 +304,15 @@ def run_summarise(topics: list[str]) -> list[TopicDigest]:
     for topic in topics:
         logger.info("--- Summarising topic: '%s' ---", topic)
 
-        clusters = fetch_clusters_by_topic(topic)
+        if precomputed_clusters and topic in precomputed_clusters:
+            clusters = precomputed_clusters[topic]
+        else:
+            all_articles = fetch_recent_by_topic(topic, top_k=100)
+            if not all_articles:
+                logger.warning("No articles found for topic '%s'", topic)
+                continue
+            clusters = cluster_articles(all_articles)
+
         if not clusters:
             logger.warning("No articles found for topic '%s'", topic)
             continue

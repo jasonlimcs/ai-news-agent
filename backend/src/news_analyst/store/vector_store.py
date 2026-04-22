@@ -1,9 +1,10 @@
 """
 Pinecone vector store client.
 
-Stores article embeddings and supports story-level clustering:
-articles about the same event are grouped by cluster_id rather
-than being discarded as duplicates.
+Stores article embeddings.  Clustering is performed at query time via
+``cluster_articles()`` using agglomerative clustering over the full set
+of article embeddings -- this avoids the order-dependent drift of greedy
+ingest-time clustering.
 """
 
 from __future__ import annotations
@@ -15,7 +16,9 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
 
+import numpy as np
 from pinecone import Pinecone, ServerlessSpec
+from scipy.cluster.hierarchy import fcluster, linkage
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from news_analyst.embeddings.embedder import EMBEDDING_DIM
@@ -23,8 +26,12 @@ from news_analyst.embeddings.embedder import EMBEDDING_DIM
 logger = logging.getLogger(__name__)
 
 INDEX_NAME = "news-analyst"
-CLUSTER_THRESHOLD = float(os.environ.get("CLUSTER_THRESHOLD", "0.80"))
+CLUSTER_THRESHOLD = float(os.environ.get("CLUSTER_THRESHOLD", "0.88"))
 
+
+# ---------------------------------------------------------------------------
+# Pinecone helpers
+# ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=1)
 def _get_index():
@@ -53,53 +60,15 @@ def _get_index():
     wait=wait_exponential(multiplier=1, min=2, max=10),
     reraise=True,
 )
-def find_cluster(vector: list[float], topic: str) -> str | None:
-    """Return the cluster_id of the nearest stored article if it exceeds
-    CLUSTER_THRESHOLD, otherwise return None (caller should create a new
-    cluster)."""
-    index = _get_index()
-    results = index.query(
-        vector=vector,
-        top_k=1,
-        filter={"topic": {"$eq": topic}},
-        include_metadata=True,
-    )
-    matches = results.get("matches", [])
-    if not matches:
-        return None
-
-    score: float = matches[0]["score"]
-    cluster_id = matches[0].get("metadata", {}).get("cluster_id")
-    logger.debug(
-        "Cluster similarity score: %.4f (threshold: %.2f)", score, CLUSTER_THRESHOLD
-    )
-    if score >= CLUSTER_THRESHOLD and cluster_id:
-        return cluster_id
-    return None
-
-
-def new_cluster_id() -> str:
-    return uuid.uuid4().hex[:16]
-
-
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=1, min=2, max=10),
-    reraise=True,
-)
 def upsert_article(
     article_id: str,
     vector: list[float],
     metadata: dict,
 ):
-    """Upsert a single article embedding and its metadata to Pinecone.
-
-    metadata must include at least: topic, title, url, published_at,
-    cluster_id, sentiment_label, sentiment_score.
-    """
+    """Upsert a single article embedding and its metadata to Pinecone."""
     index = _get_index()
     index.upsert(vectors=[{"id": article_id, "values": vector, "metadata": metadata}])
-    logger.debug("Upserted article: %s (cluster %s)", article_id, metadata.get("cluster_id"))
+    logger.debug("Upserted article: %s", article_id)
 
 
 @retry(
@@ -121,31 +90,75 @@ def fetch_recent_by_topic(topic: str, top_k: int = 50) -> list[dict]:
     return [{"article_id": m["id"], **m["metadata"]} for m in matches]
 
 
-def fetch_clusters_by_topic(topic: str, top_k: int = 100) -> dict[str, list[dict]]:
-    """Return articles for a topic grouped by cluster_id.
+# ---------------------------------------------------------------------------
+# Batch clustering
+# ---------------------------------------------------------------------------
 
-    Each value list is sorted newest-first.  The outer dict is sorted so
-    clusters with the most recent article come first.
+def cluster_articles(articles: list[dict]) -> dict[str, list[dict]]:
+    """Group articles into story clusters using agglomerative clustering.
+
+    Computes embeddings for every article, builds a cosine-distance
+    linkage matrix, and cuts the dendrogram at ``1 - CLUSTER_THRESHOLD``
+    so only articles with pairwise cosine similarity >= CLUSTER_THRESHOLD
+    share a cluster.
+
+    Returns a dict mapping generated cluster_id -> list of articles,
+    sorted so the cluster with the newest article comes first.
     """
-    articles = fetch_recent_by_topic(topic, top_k=top_k)
+    from news_analyst.embeddings.embedder import embed_batch
 
-    clusters: dict[str, list[dict]] = defaultdict(list)
-    for article in articles:
-        cid = article.get("cluster_id", "unclustered")
-        clusters[cid].append(article)
+    if not articles:
+        return {}
 
-    for cid in clusters:
-        clusters[cid].sort(
-            key=lambda a: a.get("published_at", ""), reverse=True
-        )
+    if len(articles) == 1:
+        cid = uuid.uuid4().hex[:16]
+        return {cid: articles}
 
-    def _newest(arts: list[dict]) -> str:
-        return max((a.get("published_at", "") for a in arts), default="")
+    texts = [
+        f"{a.get('title', '')}. {a.get('description', '')}" for a in articles
+    ]
+    vectors = np.array(embed_batch(texts))
 
-    return dict(
-        sorted(clusters.items(), key=lambda kv: _newest(kv[1]), reverse=True)
+    # Normalise so dot product == cosine similarity
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    vectors = vectors / norms
+
+    # scipy needs a condensed distance matrix; cosine distance = 1 - similarity
+    distance_threshold = 1.0 - CLUSTER_THRESHOLD
+
+    Z = linkage(vectors, method="average", metric="cosine")
+    labels = fcluster(Z, t=distance_threshold, criterion="distance")
+
+    groups: dict[int, list[dict]] = defaultdict(list)
+    for label, article in zip(labels, articles):
+        groups[int(label)].append(article)
+
+    # Assign stable UUIDs and sort newest-cluster-first
+    result: dict[str, list[dict]] = {}
+    for _, group in sorted(
+        groups.items(),
+        key=lambda kv: max(
+            (a.get("published_at", "") for a in kv[1]), default=""
+        ),
+        reverse=True,
+    ):
+        group.sort(key=lambda a: a.get("published_at", ""), reverse=True)
+        cid = uuid.uuid4().hex[:16]
+        result[cid] = group
+
+    logger.info(
+        "Clustered %d articles into %d story clusters (threshold=%.2f)",
+        len(articles),
+        len(result),
+        CLUSTER_THRESHOLD,
     )
+    return result
 
+
+# ---------------------------------------------------------------------------
+# Convenience grouping helpers
+# ---------------------------------------------------------------------------
 
 def fetch_articles_by_date(topic: str, top_k: int = 100) -> dict[str, list[dict]]:
     """Return articles for a topic grouped by date string (e.g. '2026-04-13').

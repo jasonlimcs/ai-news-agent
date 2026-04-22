@@ -21,7 +21,7 @@ from news_analyst.pipelines.summarise import (
     TopicDigest,
     run_summarise,
 )
-from news_analyst.store.vector_store import fetch_clusters_by_topic, fetch_recent_by_topic
+from news_analyst.store.vector_store import cluster_articles, fetch_recent_by_topic
 
 load_dotenv()
 
@@ -196,6 +196,8 @@ query = st.text_input(
 if query:
     cache_key = f"digest_{query}"
 
+    clusters_key = f"clusters_{query}"
+
     if cache_key not in st.session_state:
         progress = st.empty()
 
@@ -203,10 +205,18 @@ if query:
         run_ingest([query])
 
         progress.info("\U0001f9e9 Clustering stories and analysing perspectives\u2026")
-        digests = run_summarise([query])
+        all_articles = fetch_recent_by_topic(query, top_k=100)
+        clusters_map = cluster_articles(all_articles)
+        st.session_state[clusters_key] = clusters_map
+
+        digests = run_summarise(
+            [query], precomputed_clusters={query: clusters_map}
+        )
         st.session_state[cache_key] = digests[0] if digests else None
 
         progress.empty()
+
+    clusters_map: dict[str, list[dict]] = st.session_state.get(clusters_key, {})
 
     digest: TopicDigest | None = st.session_state.get(cache_key)
 
@@ -254,14 +264,14 @@ if query:
                     _render_cluster_card(cluster)
 
                     # Nested expander for raw articles in this cluster
-                    cluster_articles = fetch_clusters_by_topic(query).get(
+                    articles_in_cluster = clusters_map.get(
                         cluster.cluster_id, []
                     )
-                    if cluster_articles:
+                    if articles_in_cluster:
                         with st.expander(
-                            f"View {len(cluster_articles)} individual articles"
+                            f"View {len(articles_in_cluster)} individual articles"
                         ):
-                            for art in cluster_articles:
+                            for art in articles_in_cluster:
                                 _render_article_row(art)
 
         # -- Tab 2: All articles flat --
